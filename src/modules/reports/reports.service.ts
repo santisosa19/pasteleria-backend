@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import {
+  Prisma,
   SaleStatus,
   StockMovementSourceType,
   StockMovementType,
@@ -50,6 +51,7 @@ export class ReportsService {
     const range = this.getDateRange(query);
     const saleItems = await this.prisma.saleItem.findMany({
       include: {
+        sale: { select: { totalAmount: true } },
         product: {
           select: {
             id: true,
@@ -65,6 +67,16 @@ export class ReportsService {
         },
       },
     });
+    const bySale = new Map<string, typeof saleItems>();
+    for (const item of saleItems) {
+      const items = bySale.get(item.saleId);
+      if (items) {
+        items.push(item);
+      } else {
+        bySale.set(item.saleId, [item]);
+      }
+    }
+
     const byProduct = new Map<
       string,
       {
@@ -72,42 +84,51 @@ export class ReportsService {
         productName: string;
         sku?: string | null;
         quantitySold: number;
-        revenue: number;
+        revenueCents: bigint;
         estimatedCost: number;
-        grossProfit: number;
+        grossProfitCents: bigint;
       }
     >();
 
-    for (const item of saleItems) {
-      const current = byProduct.get(item.productId) ?? {
-        productId: item.productId,
-        productName: item.product.name,
-        sku: item.product.sku,
-        quantitySold: 0,
-        revenue: 0,
-        estimatedCost: 0,
-        grossProfit: 0,
-      };
-      const quantity = Number(item.quantity);
-      const estimatedCost = Number(item.unitCostEstimate) * quantity;
+    for (const items of bySale.values()) {
+      const shares = this.allocateSaleReduction(
+        items,
+        items[0].sale.totalAmount,
+      );
+      for (const { item, subtotalCents, reductionCents } of shares) {
+        const current = byProduct.get(item.productId) ?? {
+          productId: item.productId,
+          productName: item.product.name,
+          sku: item.product.sku,
+          quantitySold: 0,
+          revenueCents: 0n,
+          estimatedCost: 0,
+          grossProfitCents: 0n,
+        };
+        const quantity = Number(item.quantity);
 
-      current.quantitySold += quantity;
-      current.revenue += Number(item.subtotal);
-      current.estimatedCost += estimatedCost;
-      current.grossProfit += Number(item.profitEstimate);
-      byProduct.set(item.productId, current);
+        current.quantitySold += quantity;
+        current.revenueCents += subtotalCents - reductionCents;
+        current.estimatedCost += Number(item.unitCostEstimate) * quantity;
+        current.grossProfitCents +=
+          this.toCents(item.profitEstimate) - reductionCents;
+        byProduct.set(item.productId, current);
+      }
     }
 
     return {
       period: this.toPeriodResponse(range),
       products: Array.from(byProduct.values())
-        .map((product) => ({
-          ...product,
-          marginPercent:
-            product.revenue > 0
-              ? (product.grossProfit / product.revenue) * 100
-              : 0,
-        }))
+        .map(({ revenueCents, grossProfitCents, ...product }) => {
+          const revenue = Number(revenueCents) / 100;
+          const grossProfit = Number(grossProfitCents) / 100;
+          return {
+            ...product,
+            revenue,
+            grossProfit,
+            marginPercent: revenue > 0 ? (grossProfit / revenue) * 100 : 0,
+          };
+        })
         .sort((a, b) => b.grossProfit - a.grossProfit),
     };
   }
@@ -219,6 +240,58 @@ export class ReportsService {
         (a, b) => b.estimatedCost - a.estimatedCost,
       ),
     };
+  }
+
+  private allocateSaleReduction<
+    T extends { id: string; subtotal: Prisma.Decimal },
+  >(items: T[], totalAmount: Prisma.Decimal) {
+    const shares = items.map((item) => ({
+      item,
+      subtotalCents: this.toCents(item.subtotal),
+      reductionCents: 0n,
+      remainder: 0n,
+    }));
+    const subtotal = shares.reduce(
+      (sum, share) => sum + share.subtotalCents,
+      0n,
+    );
+    if (subtotal === 0n) return shares;
+
+    // Using the persisted total accounts for both the discount and independent line rounding.
+    const reduction = subtotal - this.toCents(totalAmount);
+    if (reduction === 0n) return shares;
+
+    const direction = reduction > 0n ? 1n : -1n;
+    let unallocated = reduction;
+    for (const share of shares) {
+      const numerator = reduction * share.subtotalCents;
+      share.reductionCents = numerator / subtotal;
+      share.remainder = (numerator % subtotal) * direction;
+      unallocated -= share.reductionCents;
+    }
+
+    if (unallocated !== 0n) {
+      const ranked = shares
+        .filter((share) => share.remainder > 0n)
+        .sort((a, b) =>
+          a.remainder === b.remainder
+            ? a.item.id.localeCompare(b.item.id)
+            : a.remainder > b.remainder
+              ? -1
+              : 1,
+        );
+      for (const share of ranked) {
+        share.reductionCents += direction;
+        unallocated -= direction;
+        if (unallocated === 0n) break;
+      }
+    }
+
+    return shares;
+  }
+
+  private toCents(value: Prisma.Decimal) {
+    return BigInt(value.times(100).toFixed(0));
   }
 
   private getDateRange(query: ReportPeriodQueryDto): DateRange {
