@@ -7,6 +7,8 @@ import {
 import { OrderStatus, PaymentStatus, Prisma } from '@prisma/client';
 import { AuthenticatedUser } from '../../common/types/authenticated-user';
 import { PrismaService } from '../database/prisma.service';
+import { summarizeOrderPayments } from '../orders/order-payment-summary';
+import { runOrderWorkflowTransaction } from '../orders/order-workflow-transaction';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { PaymentQueryDto } from './dto/payment-query.dto';
 import { UpdatePaymentStatusDto } from './dto/update-payment-status.dto';
@@ -37,7 +39,9 @@ export class PaymentsService {
 
   async create(dto: CreatePaymentDto, user: AuthenticatedUser) {
     const provider = this.normalizeProvider(dto.provider);
+    const providerPaymentId = this.cleanOptionalString(dto.providerPaymentId);
     const status = dto.status ?? PaymentStatus.APPROVED;
+    const amount = new Prisma.Decimal(dto.amount);
 
     if (status === PaymentStatus.REFUNDED) {
       throw new BadRequestException(
@@ -45,25 +49,26 @@ export class PaymentsService {
       );
     }
 
-    if (dto.providerPaymentId) {
-      await this.ensureProviderPaymentIsAvailable(
-        provider,
-        dto.providerPaymentId,
-      );
-    }
+    return runOrderWorkflowTransaction(this.prisma, async (tx) => {
+      if (providerPaymentId) {
+        await this.ensureProviderPaymentIsAvailable(
+          tx,
+          provider,
+          providerPaymentId,
+        );
+      }
 
-    if (dto.orderId) {
-      await this.ensureOrderCanReceivePayment(dto.orderId, dto.amount);
-    }
+      if (dto.orderId) {
+        await this.ensureOrderCanReceivePayment(tx, dto.orderId, amount);
+      }
 
-    return this.prisma.$transaction(async (tx) => {
       const payment = await tx.payment.create({
         data: {
           orderId: dto.orderId,
           provider,
-          providerPaymentId: this.cleanOptionalString(dto.providerPaymentId),
+          providerPaymentId,
           status,
-          amount: dto.amount,
+          amount,
           paidAt: this.getPaidAt(status, dto.paidAt),
           rawPayload: dto.rawPayload as Prisma.InputJsonValue | undefined,
         },
@@ -123,27 +128,34 @@ export class PaymentsService {
     dto: UpdatePaymentStatusDto,
     user: AuthenticatedUser,
   ) {
-    const payment = await this.findOne(id);
+    return runOrderWorkflowTransaction(this.prisma, async (tx) => {
+      const payment = await tx.payment.findUnique({
+        include: paymentInclude,
+        where: { id },
+      });
 
-    if (payment.status === dto.status) {
-      return payment;
-    }
+      if (!payment) {
+        throw new NotFoundException('Pago no encontrado.');
+      }
 
-    if (!allowedStatusTransitions[payment.status].includes(dto.status)) {
-      throw new ConflictException(
-        `No se puede cambiar el estado del pago de ${payment.status} a ${dto.status}.`,
-      );
-    }
+      if (payment.status === dto.status) {
+        return payment;
+      }
 
-    if (dto.status === PaymentStatus.APPROVED && payment.orderId) {
-      await this.ensureOrderCanReceivePayment(
-        payment.orderId,
-        Number(payment.amount),
-        payment.id,
-      );
-    }
+      if (!allowedStatusTransitions[payment.status].includes(dto.status)) {
+        throw new ConflictException(
+          `No se puede cambiar el estado del pago de ${payment.status} a ${dto.status}.`,
+        );
+      }
 
-    return this.prisma.$transaction(async (tx) => {
+      if (dto.status === PaymentStatus.APPROVED && payment.orderId) {
+        await this.ensureOrderCanReceivePayment(
+          tx,
+          payment.orderId,
+          payment.amount,
+        );
+      }
+
       const updatedPayment = await tx.payment.update({
         data: {
           status: dto.status,
@@ -171,11 +183,11 @@ export class PaymentsService {
   }
 
   private async ensureOrderCanReceivePayment(
+    tx: Prisma.TransactionClient,
     orderId: string,
-    amount: number,
-    ignoredPaymentId?: string,
+    amount: Prisma.Decimal,
   ) {
-    const order = await this.prisma.order.findUnique({
+    const order = await tx.order.findUnique({
       include: {
         payments: true,
       },
@@ -187,30 +199,27 @@ export class PaymentsService {
     }
 
     if (order.status === OrderStatus.CANCELLED) {
-      throw new BadRequestException('No se puede pagar un pedido cancelado.');
+      throw new ConflictException('No se puede pagar un pedido cancelado.');
     }
 
-    const approvedAmount = order.payments
-      .filter(
-        (payment) =>
-          payment.status === PaymentStatus.APPROVED &&
-          payment.id !== ignoredPaymentId,
-      )
-      .reduce((sum, payment) => sum + Number(payment.amount), 0);
-    const pendingAmount = Number(order.totalAmount) - approvedAmount;
+    if (order.status === OrderStatus.DELIVERED) {
+      throw new ConflictException('No se puede pagar un pedido ya entregado.');
+    }
 
-    if (amount > pendingAmount) {
+    const { remainingAmount } = summarizeOrderPayments(order);
+    if (amount.greaterThan(remainingAmount)) {
       throw new BadRequestException(
-        'El monto del pago supera el saldo pendiente del pedido.',
+        `El monto del pago supera el saldo pendiente del pedido (${remainingAmount.toFixed(2)}).`,
       );
     }
   }
 
   private async ensureProviderPaymentIsAvailable(
+    tx: Prisma.TransactionClient,
     provider: string,
     providerPaymentId: string,
   ) {
-    const existingPayment = await this.prisma.payment.findFirst({
+    const existingPayment = await tx.payment.findFirst({
       where: {
         provider,
         providerPaymentId,

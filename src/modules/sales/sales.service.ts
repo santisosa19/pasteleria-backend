@@ -148,6 +148,12 @@ export class SalesService {
   async cancel(id: string, dto: CancelSaleDto, user: AuthenticatedUser) {
     const sale = await this.findOne(id);
 
+    if (sale.orderId) {
+      throw new ConflictException(
+        'No se puede cancelar una venta vinculada a un pedido desde Ventas.',
+      );
+    }
+
     if (sale.status === SaleStatus.CANCELLED) {
       throw new ConflictException('La venta ya esta cancelada');
     }

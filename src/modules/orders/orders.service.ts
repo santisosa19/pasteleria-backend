@@ -16,6 +16,11 @@ import { PrismaService } from '../database/prisma.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { OrderItemDto } from './dto/order-item.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
+import {
+  summarizeOrderPayments,
+  withPaymentSummary,
+} from './order-payment-summary';
+import { runOrderWorkflowTransaction } from './order-workflow-transaction';
 
 const orderInclude = {
   customer: true,
@@ -26,6 +31,14 @@ const orderInclude = {
   },
   payments: true,
   sale: true,
+} as const;
+
+const conversionSaleInclude = {
+  order: { include: { customer: true } },
+  createdBy: {
+    select: { id: true, username: true, firstName: true, lastName: true },
+  },
+  items: { include: { product: true } },
 } as const;
 
 type CalculatedOrderItem = {
@@ -54,7 +67,7 @@ const allowedStatusTransitions: Record<OrderStatus, OrderStatus[]> = {
     OrderStatus.CANCELLED,
   ],
   [OrderStatus.IN_PRODUCTION]: [OrderStatus.READY, OrderStatus.CANCELLED],
-  [OrderStatus.READY]: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
+  [OrderStatus.READY]: [OrderStatus.CANCELLED],
   [OrderStatus.DELIVERED]: [],
   [OrderStatus.CANCELLED]: [],
 };
@@ -101,6 +114,7 @@ export class OrdersService {
             })),
           },
         },
+        include: orderInclude,
       });
 
       await tx.auditLog.create({
@@ -118,18 +132,16 @@ export class OrdersService {
         },
       });
 
-      return tx.order.findUniqueOrThrow({
-        include: orderInclude,
-        where: { id: order.id },
-      });
+      return withPaymentSummary(order);
     });
   }
 
-  findAll() {
-    return this.prisma.order.findMany({
+  async findAll() {
+    const orders = await this.prisma.order.findMany({
       include: orderInclude,
       orderBy: { createdAt: 'desc' },
     });
+    return orders.map(withPaymentSummary);
   }
 
   async findOne(id: string) {
@@ -142,7 +154,7 @@ export class OrdersService {
       throw new NotFoundException('Pedido no encontrado');
     }
 
-    return order;
+    return withPaymentSummary(order);
   }
 
   async updateStatus(
@@ -150,19 +162,41 @@ export class OrdersService {
     dto: UpdateOrderStatusDto,
     user: AuthenticatedUser,
   ) {
-    const order = await this.findOne(id);
+    return runOrderWorkflowTransaction(this.prisma, async (tx) => {
+      const order = await tx.order.findUnique({
+        include: orderInclude,
+        where: { id },
+      });
 
-    if (order.status === dto.status) {
-      return order;
-    }
+      if (!order) {
+        throw new NotFoundException('Pedido no encontrado');
+      }
 
-    if (!allowedStatusTransitions[order.status].includes(dto.status)) {
-      throw new ConflictException(
-        `No se puede cambiar el estado del pedido de ${order.status} a ${dto.status}`,
-      );
-    }
+      if (dto.status === OrderStatus.DELIVERED) {
+        throw new ConflictException(
+          'Para entregar el pedido, usa la entrega con registro de venta.',
+        );
+      }
 
-    return this.prisma.$transaction(async (tx) => {
+      if (order.status === dto.status) {
+        return withPaymentSummary(order);
+      }
+
+      if (!allowedStatusTransitions[order.status].includes(dto.status)) {
+        throw new ConflictException(
+          `No se puede cambiar el estado del pedido de ${order.status} a ${dto.status}`,
+        );
+      }
+
+      if (dto.status === OrderStatus.CONFIRMED) {
+        const summary = summarizeOrderPayments(order);
+        if (!summary.meetsConfirmationMinimum) {
+          throw new ConflictException(
+            `Para confirmar el pedido, se necesita al menos el 50% de pago aprobado (${summary.minimumConfirmationAmount.toFixed(2)}).`,
+          );
+        }
+      }
+
       const updatedOrder = await tx.order.update({
         data: { status: dto.status },
         include: orderInclude,
@@ -182,24 +216,27 @@ export class OrdersService {
         },
       });
 
-      return updatedOrder;
+      return withPaymentSummary(updatedOrder);
     });
   }
 
   async convertToSale(id: string, user: AuthenticatedUser) {
-    const order = await this.prisma.order.findUnique({
-      include: {
-        sale: true,
-        items: {
-          include: {
-            product: {
-              include: {
-                recipe: {
-                  include: {
-                    ingredients: {
-                      include: {
-                        rawMaterial: true,
-                        unit: true,
+    return runOrderWorkflowTransaction(this.prisma, async (tx) => {
+      const order = await tx.order.findUnique({
+        include: {
+          sale: { include: conversionSaleInclude },
+          payments: true,
+          items: {
+            include: {
+              product: {
+                include: {
+                  recipe: {
+                    include: {
+                      ingredients: {
+                        include: {
+                          rawMaterial: true,
+                          unit: true,
+                        },
                       },
                     },
                   },
@@ -208,109 +245,101 @@ export class OrdersService {
             },
           },
         },
-      },
-      where: { id },
-    });
+        where: { id },
+      });
 
-    if (!order) {
-      throw new NotFoundException('Pedido no encontrado');
-    }
+      if (!order) {
+        throw new NotFoundException('Pedido no encontrado');
+      }
 
-    if (order.sale) {
-      throw new ConflictException('El pedido ya fue convertido en venta');
-    }
+      if (order.sale) {
+        return order.sale;
+      }
 
-    if (order.status === OrderStatus.PENDING) {
-      throw new BadRequestException(
-        'El pedido debe estar confirmado antes de convertirlo en venta',
+      if (order.status === OrderStatus.DELIVERED) {
+        throw new ConflictException(
+          'El pedido ya figura como entregado, pero no tiene una venta vinculada.',
+        );
+      }
+
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new ConflictException(
+          'No se puede entregar un pedido cancelado.',
+        );
+      }
+
+      if (order.status !== OrderStatus.READY) {
+        throw new ConflictException(
+          'El pedido debe estar en estado Listo (READY) para entregarlo.',
+        );
+      }
+
+      const summary = summarizeOrderPayments(order);
+      if (!summary.isFullyPaid) {
+        throw new ConflictException(
+          `Para entregar el pedido, se debe aprobar el pago del saldo pendiente (${summary.remainingAmount.toFixed(2)}).`,
+        );
+      }
+
+      const { items, stockConsumptions } = this.calculateSaleFromOrder(
+        order.items,
       );
-    }
+      const totalCost = items.reduce(
+        (sum, item) => sum + item.unitCostEstimate * item.quantity,
+        0,
+      );
+      const grossProfit = Number(order.totalAmount) - totalCost;
 
-    if (order.status === OrderStatus.CANCELLED) {
-      throw new BadRequestException('No se puede vender un pedido cancelado');
-    }
+      // Concurrent deliveries contend on the order before inserting a sale.
+      await tx.order.update({
+        data: { status: OrderStatus.DELIVERED },
+        where: { id: order.id },
+      });
 
-    const { items, stockConsumptions } = this.calculateSaleFromOrder(
-      order.items,
-    );
-    const totalCost = items.reduce(
-      (sum, item) => sum + item.unitCostEstimate * item.quantity,
-      0,
-    );
-    const grossProfit = Number(order.totalAmount) - totalCost;
-
-    return this.prisma.$transaction(
-      async (tx) => {
-        const sale = await tx.sale.create({
-          data: {
-            orderId: order.id,
-            soldAt: new Date(),
-            subtotal: order.subtotal,
-            discount: order.discount,
-            totalAmount: order.totalAmount,
-            grossProfit,
-            createdById: user.id,
-            items: {
-              create: items.map((item) => ({
-                productId: item.productId,
-                quantity: item.quantity,
-                unitPrice: item.unitPrice,
-                unitCostEstimate: item.unitCostEstimate,
-                subtotal: item.subtotal,
-                profitEstimate: item.profitEstimate,
-              })),
-            },
+      const sale = await tx.sale.create({
+        data: {
+          orderId: order.id,
+          soldAt: new Date(),
+          subtotal: order.subtotal,
+          discount: order.discount,
+          totalAmount: order.totalAmount,
+          grossProfit,
+          createdById: user.id,
+          items: {
+            create: items.map((item) => ({
+              productId: item.productId,
+              quantity: item.quantity,
+              unitPrice: item.unitPrice,
+              unitCostEstimate: item.unitCostEstimate,
+              subtotal: item.subtotal,
+              profitEstimate: item.profitEstimate,
+            })),
           },
-        });
+        },
+      });
 
-        for (const consumption of stockConsumptions) {
-          await this.applyStockOutput(tx, sale.id, consumption, user.id);
-        }
+      for (const consumption of stockConsumptions) {
+        await this.applyStockOutput(tx, sale.id, consumption, user.id);
+      }
 
-        await tx.order.update({
-          data: { status: OrderStatus.DELIVERED },
-          where: { id: order.id },
-        });
-
-        await tx.auditLog.create({
-          data: {
-            actorUserId: user.id,
-            action: 'orders.convert_to_sale',
-            entityName: 'Order',
-            entityId: order.id,
-            metadata: {
-              saleId: sale.id,
-              totalAmount: Number(order.totalAmount),
-            },
+      await tx.auditLog.create({
+        data: {
+          actorUserId: user.id,
+          action: 'orders.convert_to_sale',
+          entityName: 'Order',
+          entityId: order.id,
+          metadata: {
+            saleId: sale.id,
+            totalAmount: Number(order.totalAmount),
           },
-        });
+        },
+      });
 
-        return tx.sale.findUniqueOrThrow({
-          include: {
-            order: {
-              include: {
-                customer: true,
-              },
-            },
-            createdBy: {
-              select: {
-                id: true,
-                username: true,
-                firstName: true,
-                lastName: true,
-              },
-            },
-            items: {
-              include: {
-                product: true,
-              },
-            },
-          },
-          where: { id: sale.id },
-        });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+      return tx.sale.findUniqueOrThrow({
+        include: conversionSaleInclude,
+        where: { id: sale.id },
+      });
+    });
   }
 
   private async calculateItems(items: OrderItemDto[], channel: OrderChannel) {
