@@ -71,7 +71,11 @@ export class RolesService {
   }
 
   async update(id: string, dto: UpdateRoleDto) {
-    await this.findOne(id);
+    const role = await this.findOne(id);
+
+    if (role.name === 'admin') {
+      throw new BadRequestException('No se puede modificar el rol admin');
+    }
 
     const name = dto.name === undefined ? undefined : this.cleanName(dto.name);
 
@@ -97,7 +101,14 @@ export class RolesService {
   }
 
   async updatePermissions(id: string, dto: UpdateRolePermissionsDto) {
-    await this.findOne(id);
+    const role = await this.findOne(id);
+
+    if (role.name === 'admin') {
+      throw new BadRequestException(
+        'No se pueden modificar los permisos del rol admin',
+      );
+    }
+
     await this.ensurePermissionsExist(dto.permissionIds);
 
     return this.prisma.$transaction(async (tx) => {
