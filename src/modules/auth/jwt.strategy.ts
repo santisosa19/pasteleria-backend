@@ -34,7 +34,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       where: { id: payload.sub },
     });
 
-    if (!user?.isActive) {
+    // Access tokens issued before the migration belong to version zero only.
+    const sessionVersion =
+      payload.sessionVersion === undefined ? 0 : payload.sessionVersion;
+    if (!user?.isActive || user.sessionVersion !== sessionVersion) {
       throw new UnauthorizedException('Token invalido');
     }
 

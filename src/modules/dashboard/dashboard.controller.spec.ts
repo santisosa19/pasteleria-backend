@@ -64,6 +64,7 @@ describe('GET /dashboard/summary', () => {
   function requestWithPermissions(codes: string[]) {
     prisma.user.findUnique.mockResolvedValue({
       isActive: true,
+      sessionVersion: 0,
       role: { permissions: codes.map((code) => ({ permission: { code } })) },
     });
     return app.inject({

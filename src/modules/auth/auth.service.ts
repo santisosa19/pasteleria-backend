@@ -1,10 +1,16 @@
 import { randomBytes, createHash } from 'node:crypto';
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import { Prisma } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { PrismaService } from '../database/prisma.service';
 import { AuthenticatedUser } from '../../common/types/authenticated-user';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { LoginDto } from './dto/login.dto';
 
 const userInclude = {
@@ -20,6 +26,18 @@ const userInclude = {
 } as const;
 
 type JwtDuration = `${number}${'s' | 'm' | 'h' | 'd'}`;
+const credentialSelect = {
+  id: true,
+  isActive: true,
+  passwordHash: true,
+  sessionVersion: true,
+} as const;
+const readCommitted = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
+const invalidCredentials = 'Credenciales invalidas';
+const invalidRefreshToken = 'Token de actualizacion invalido';
+const wrongCurrentPassword = 'La contrasena actual es incorrecta';
 
 @Injectable()
 export class AuthService {
@@ -30,71 +48,126 @@ export class AuthService {
   ) {}
 
   async login(dto: LoginDto) {
-    const user = await this.prisma.user.findUnique({
-      include: userInclude,
+    const credentials = await this.prisma.user.findUnique({
+      select: credentialSelect,
       where: { username: dto.username },
     });
 
-    if (!user?.isActive) {
-      throw new UnauthorizedException('Credenciales invalidas');
+    if (
+      !credentials?.isActive ||
+      !(await bcrypt.compare(dto.password, credentials.passwordHash))
+    ) {
+      throw new UnauthorizedException(invalidCredentials);
     }
 
-    const passwordMatches = await bcrypt.compare(
-      dto.password,
-      user.passwordHash,
-    );
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockUserForIssuance(tx, credentials.id);
+      const user = await tx.user.findUnique({
+        include: userInclude,
+        where: {
+          id: credentials.id,
+          isActive: true,
+          passwordHash: credentials.passwordHash,
+          sessionVersion: credentials.sessionVersion,
+        },
+      });
 
-    if (!passwordMatches) {
-      throw new UnauthorizedException('Credenciales invalidas');
-    }
+      if (!user) {
+        throw new UnauthorizedException(invalidCredentials);
+      }
 
-    const authenticatedUser = this.toAuthenticatedUser(user);
-    const tokens = await this.issueTokens(
-      authenticatedUser.id,
-      authenticatedUser.username,
-    );
-
-    return {
-      ...tokens,
-      user: authenticatedUser,
-    };
+      const tokens = await this.issueTokens(tx, user);
+      return { ...tokens, user: this.toAuthenticatedUser(user) };
+    }, readCommitted);
   }
 
   async refresh(refreshToken: string) {
-    const tokenHash = this.hashToken(refreshToken);
     const storedToken = await this.prisma.refreshToken.findUnique({
-      include: {
-        user: {
-          include: userInclude,
-        },
+      select: { id: true, userId: true },
+      where: {
+        tokenHash: this.hashToken(refreshToken),
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
       },
-      where: { tokenHash },
     });
 
-    if (
-      !storedToken ||
-      storedToken.revokedAt ||
-      storedToken.expiresAt <= new Date() ||
-      !storedToken.user.isActive
-    ) {
-      throw new UnauthorizedException('Token de actualizacion invalido');
+    if (!storedToken) {
+      throw new UnauthorizedException(invalidRefreshToken);
     }
 
-    await this.prisma.refreshToken.update({
-      data: { revokedAt: new Date() },
-      where: { id: storedToken.id },
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockUserForIssuance(tx, storedToken.userId);
+      const user = await tx.user.findUnique({
+        include: userInclude,
+        where: { id: storedToken.userId, isActive: true },
+      });
+
+      if (!user) {
+        throw new UnauthorizedException(invalidRefreshToken);
+      }
+
+      const now = new Date();
+      const consumed = await tx.refreshToken.updateMany({
+        data: { revokedAt: now },
+        where: {
+          id: storedToken.id,
+          revokedAt: null,
+          expiresAt: { gt: now },
+        },
+      });
+      if (consumed.count !== 1) {
+        throw new UnauthorizedException(invalidRefreshToken);
+      }
+
+      const tokens = await this.issueTokens(tx, user);
+      return { ...tokens, user: this.toAuthenticatedUser(user) };
+    }, readCommitted);
+  }
+
+  async changePassword(userId: string, dto: ChangePasswordDto) {
+    const credentials = await this.prisma.user.findUnique({
+      select: credentialSelect,
+      where: { id: userId },
     });
+    if (!credentials?.isActive) {
+      throw new UnauthorizedException('Token invalido');
+    }
+    if (
+      !(await bcrypt.compare(dto.currentPassword, credentials.passwordHash))
+    ) {
+      throw new BadRequestException(wrongCurrentPassword);
+    }
 
-    const authenticatedUser = this.toAuthenticatedUser(storedToken.user);
-    const tokens = await this.issueTokens(
-      authenticatedUser.id,
-      authenticatedUser.username,
-    );
+    const passwordHash = await bcrypt.hash(dto.newPassword, 12);
+    await this.prisma.$transaction(async (tx) => {
+      // The conditional UPDATE locks the same user row as login and refresh.
+      const updated = await tx.user.updateMany({
+        data: { passwordHash, sessionVersion: { increment: 1 } },
+        where: {
+          id: userId,
+          isActive: true,
+          passwordHash: credentials.passwordHash,
+          sessionVersion: credentials.sessionVersion,
+        },
+      });
+      if (updated.count !== 1) {
+        throw new BadRequestException(wrongCurrentPassword);
+      }
 
-    return {
-      ...tokens,
-      user: authenticatedUser,
-    };
+      const revoked = await tx.refreshToken.updateMany({
+        data: { revokedAt: new Date() },
+        where: { userId, revokedAt: null },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorUserId: userId,
+          action: 'auth.password.change',
+          entityName: 'User',
+          entityId: userId,
+          metadata: { revokedRefreshTokens: revoked.count },
+        },
+      });
+    }, readCommitted);
   }
 
   async logout(refreshToken: string) {
@@ -109,9 +182,24 @@ export class AuthService {
     return { success: true };
   }
 
-  private async issueTokens(userId: string, username: string) {
+  private async lockUserForIssuance(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ) {
+    // Take the user lock before touching refresh tokens, just like a password change.
+    await tx.$queryRaw`SELECT "id" FROM "users" WHERE "id" = ${userId}::uuid FOR NO KEY UPDATE`;
+  }
+
+  private async issueTokens(
+    tx: Prisma.TransactionClient,
+    user: { id: string; username: string; sessionVersion: number },
+  ) {
     const accessToken = await this.jwtService.signAsync(
-      { sub: userId, username },
+      {
+        sub: user.id,
+        username: user.username,
+        sessionVersion: user.sessionVersion,
+      },
       {
         expiresIn: this.getAccessTokenExpiresIn(),
         secret: this.config.getOrThrow<string>('JWT_ACCESS_SECRET'),
@@ -119,9 +207,9 @@ export class AuthService {
     );
     const refreshToken = randomBytes(64).toString('hex');
 
-    await this.prisma.refreshToken.create({
+    await tx.refreshToken.create({
       data: {
-        userId,
+        userId: user.id,
         tokenHash: this.hashToken(refreshToken),
         expiresAt: new Date(
           Date.now() +
