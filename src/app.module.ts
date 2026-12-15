@@ -5,6 +5,7 @@ import { AppService } from './app.service';
 import { AuthModule } from './modules/auth/auth.module';
 import { CatalogModule } from './modules/catalog/catalog.module';
 import { CustomersModule } from './modules/customers/customers.module';
+import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { DatabaseModule } from './modules/database/database.module';
 import { InventoryModule } from './modules/inventory/inventory.module';
 import { MeasurementUnitsModule } from './modules/measurement-units/measurement-units.module';
@@ -47,6 +48,7 @@ import { validateEnv } from './config/env.validation';
     CustomersModule,
     OrdersModule,
     PaymentsModule,
+    DashboardModule,
   ],
   controllers: [AppController],
   providers: [AppService],
